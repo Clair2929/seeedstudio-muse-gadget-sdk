@@ -185,7 +185,10 @@ class LinkEpaperStatusTest(unittest.TestCase):
         for name, pin in (("SCLK", 13), ("MOSI", 14), ("CS", 15), ("DC", 16),
                           ("RST", 17), ("BUSY", 18), ("EN", 47)):
             self.assertRegex(panel, rf"#define EPD_PIN_{name}\s+{pin}\b")
-        self.assertIn("while (gpio_get_level(EPD_PIN_BUSY) == 1)", panel)
+        # BUSY wait branches on the probed IC: SSD1677 idles low, SSD2677 high.
+        self.assertIn("const int busy_idle = s_ssd2677 ? EPD_SSD2677_BUSY_IDLE_HIGH : 1;", panel)
+        self.assertIn("while (gpio_get_level(EPD_PIN_BUSY) == busy_idle)", panel)
+        self.assertIn("static bool epd_probe_is_ssd2677(void)", panel)
         self.assertIn(".bits_per_pixel  = 1,", panel)
         self.assertIn(".width           = EPD_LOGICAL_W,", panel)
         self.assertIn(".height          = EPD_LOGICAL_H,", panel)
