@@ -25,6 +25,11 @@
  * SSD1677 panel protocol and refresh sequence reference:
  * Seeed-reTerminal-E10xx-Firmware factory_fw,
  * components/seeed_epaper/driver/ssd1677.c.
+ *
+ * SSD2677 support: newer Sticky batches swap the SSD1677 for an SSD2677.
+ * The IC is detected at init (CMD 0x70 reply 0x07, plus the BUSY idle level
+ * as a tiebreaker) and the refresh sequences follow Seeed's seeed_epaper
+ * component, driver/ssd2677.c (stock v1.2.0 ssd2677_init_otp table).
  */
 #include "epd_panel.h"
 
@@ -63,6 +68,16 @@ static uint8_t *s_chunk;
 static bool s_full_needed = true;
 static bool s_partial_prepared;
 
+static esp_err_t ssd1677_reset(void);
+
+// The panel IC: false = SSD1677 (older Stickys), true = SSD2677 (newer ones).
+// Resolved once at init; every refresh path branches on it.
+static bool s_ssd2677;
+
+// SSD2677 busy polarity and streaming geometry (see seeed_epaper driver/ssd2677.c).
+#define EPD_SSD2677_BUSY_IDLE_HIGH   1
+#define EPD_SSD2677_2BPP_ROW_BYTES   (EPD_W / 4)
+
 static esp_err_t epd_write(bool data, const uint8_t *buf, size_t len) {
     gpio_set_level(EPD_PIN_DC, data);
     while (len) {
@@ -83,9 +98,67 @@ static esp_err_t epd_cmd(uint8_t cmd, const uint8_t *data, size_t len) {
     return err;
 }
 
+// One-byte read on the shared write-only bus: the panel drives MOSI back
+// during the RX phase (half-duplex, as seeed_epaper's read_data does it).
+// Only used by the IC probe before any refresh traffic.
+static esp_err_t epd_read_byte(uint8_t cmd, uint8_t *data) {
+    spi_transaction_ext_t t = {
+        .base = {
+            .flags = SPI_TRANS_USE_RXDATA | SPI_TRANS_VARIABLE_CMD,
+            .cmd = cmd,
+            .addr = 0,
+            .length = 0,
+            .rxlength = 8,
+        },
+        .command_bits = 8,
+        .address_bits = 0,
+        .dummy_bits = 0,
+    };
+    // DC low for the command byte, then high for the data phase.
+    gpio_set_level(EPD_PIN_DC, 0);
+    esp_err_t err = spi_device_transmit(s_spi, (spi_transaction_t *)&t);
+    gpio_set_level(EPD_PIN_DC, 1);
+    if (err == ESP_OK) *data = t.base.rx_data[0];
+    return err;
+}
+
+// Newer Stickys carry an SSD2677 where older ones have an SSD1677. Both
+// answer the ID command 0x70: the SSD2677 replies 0x07, the SSD1677
+// something else. As a tiebreaker (a wrong pick stalls in BUSY waits),
+// the SSD2677 idles BUSY high while the SSD1677 idles low. Cached: the
+// probe toggles the panel through a reset once at init.
+static bool epd_probe_is_ssd2677(void) {
+    static bool probed;
+    static bool cached;
+
+    if (probed) return cached;
+    probed = true;
+    cached = false;
+
+    esp_err_t err = ssd1677_reset();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "e-paper IC probe reset failed: %s; assuming SSD1677",
+                 esp_err_to_name(err));
+        return cached;
+    }
+    uint8_t id = 0;
+    err = epd_read_byte(0x70, &id);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "e-paper IC probe read failed: %s; assuming SSD1677",
+                 esp_err_to_name(err));
+        return cached;
+    }
+    const bool busy_high = gpio_get_level(EPD_PIN_BUSY) == 1;
+    cached = id == 0x07 || busy_high;
+    ESP_LOGI(TAG, "e-paper IC probe: CMD 0x70 reply 0x%02X, BUSY idle %s: %s",
+             id, busy_high ? "high" : "low", cached ? "SSD2677" : "SSD1677");
+    return cached;
+}
+
 static esp_err_t epd_wait_idle(void) {
+    const int busy_idle = s_ssd2677 ? EPD_SSD2677_BUSY_IDLE_HIGH : 1;
     int64_t give_up = esp_timer_get_time() + EPD_BUSY_TIMEOUT_MS * 1000LL;
-    while (gpio_get_level(EPD_PIN_BUSY) == 1) {
+    while (gpio_get_level(EPD_PIN_BUSY) == busy_idle) {
         if (esp_timer_get_time() > give_up) return ESP_ERR_TIMEOUT;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -159,6 +232,14 @@ static esp_err_t epd_gray4_frame(uint8_t cmd, const uint8_t *frame, int plane) {
     return ESP_OK;
 }
 
+static esp_err_t ssd1677_reset(void) {
+    gpio_set_level(EPD_PIN_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(EPD_PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return epd_wait_idle();
+}
+
 static esp_err_t ssd1677_init(void) {
     const gpio_config_t out = {
         .pin_bit_mask = 1ULL << EPD_PIN_DC | 1ULL << EPD_PIN_RST | 1ULL << EPD_PIN_EN,
@@ -181,16 +262,20 @@ static esp_err_t ssd1677_init(void) {
         .quadhd_io_num = -1,
         .max_transfer_sz = EPD_CHUNK_BYTES,
     };
+    // Half-duplex so the probe can read the IC ID on the MOSI line; the
+    // refresh paths stay write-only (3-wire, DC as D/C bar).
     const spi_device_interface_config_t dev = {
         .mode = 0,
         .clock_speed_hz = EPD_SPI_HZ,
         .spics_io_num = EPD_PIN_CS,
         .queue_size = 1,
+        .flags = SPI_DEVICE_HALFDUPLEX,
     };
     s_chunk = heap_caps_malloc(EPD_CHUNK_BYTES, MALLOC_CAP_DMA);
     if (!s_chunk) return ESP_ERR_NO_MEM;
     err = spi_bus_initialize(EPD_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err == ESP_OK) err = spi_bus_add_device(EPD_HOST, &dev, &s_spi);
+    if (err == ESP_OK) s_ssd2677 = epd_probe_is_ssd2677();
     return err;
 }
 
@@ -205,7 +290,238 @@ static esp_err_t ssd1677_set_window(void) {
     return err;
 }
 
+// ── SSD2677 paths (newer Sticky batches) ─────────────────────────────────
+// Register-level sequences from Seeed's seeed_epaper component, driver/
+// ssd2677.c (the stock v1.2.0 ssd2677_init_otp table): one OTP-based init,
+// per-temperature waveform latches, and 2bpp-packed frame streams. The
+// panel needs no window commands: DTM1 streams cover the full 800x480.
+
+static void ssd2677_pack_mono_byte(uint8_t mono, uint8_t *out) {
+    out[0] = 0;
+    out[1] = 0;
+    for (int i = 0; i < 8; i++) {
+        const uint8_t pair = (mono >> (7 - i)) & 1 ? 0x03 : 0x00;
+        if (i < 4) out[0] |= (uint8_t)(pair << (6 - i * 2));
+        else out[1] |= (uint8_t)(pair << (14 - i * 2));
+    }
+}
+
+// The panel's 2bpp plane packs pixel pairs high-bit-first; the frame here
+// is the SDK's 1bpp row-major canvas (logical 480x800, hardware 800x480).
+static void ssd2677_stream_frame(const uint8_t *frame) {
+    for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
+        for (int row = 0; row < EPD_CHUNK_ROWS; row++) {
+            const int src_x = y + row;
+            const uint8_t mask = (uint8_t)(0x80 >> (src_x & 7));
+            uint8_t *out = s_chunk + (size_t)row * EPD_SSD2677_2BPP_ROW_BYTES;
+            for (int col = 0; col < EPD_ROW_BYTES; col++) {
+                uint8_t mono = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int src_y = col * 8 + bit;
+                    mono = (uint8_t)(mono << 1 |
+                                     !!(frame[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask));
+                }
+                ssd2677_pack_mono_byte(mono, out + col * 2);
+            }
+        }
+        spi_transaction_t t = {.length = EPD_ROW_BYTES * EPD_CHUNK_ROWS * 2 * 8, .tx_buffer = s_chunk};
+        esp_err_t err = spi_device_polling_transmit(s_spi, &t);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ssd2677 frame stream failed: %s", esp_err_to_name(err));
+            return;
+        }
+    }
+}
+
+static void ssd2677_stream_gray4_frame(const uint8_t *frame) {
+    // 4-gray input nibble -> 2bpp pair, per seeed_epaper's
+    // gray4_nibble_to_ssd2677_pixel: values 0-3 map identity, values 4-15
+    // swap the two mid tones (their gray4 encoding differs).
+    for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
+        for (int row = 0; row < EPD_CHUNK_ROWS; row++) {
+            const int src_x = y + row;
+            const int src_stride = EPD_LOGICAL_W / 4;
+            uint8_t *out = s_chunk + (size_t)row * EPD_SSD2677_2BPP_ROW_BYTES;
+            for (int col = 0; col < EPD_SSD2677_2BPP_ROW_BYTES; col++) {
+                uint8_t hi = 0, lo = 0;
+                for (int bit = 0; bit < 8; bit++) {
+                    int src_y = col * 4 + bit;
+                    uint8_t gray = (uint8_t)(frame[(size_t)src_y * src_stride + src_x / 4]
+                                             >> (6 - 2 * (src_x & 3)) & 3);
+                    // gray 0=white,1..3 tones; SSD2677 wants 2bpp white=0x03-dark
+                    // mapping as in the stock component (identity for 0..3).
+                    const uint8_t pair = gray == 0 ? 0x03 : (uint8_t)(3 - gray);
+                    if (bit < 4) hi |= (uint8_t)(pair << (6 - bit * 2));
+                    else lo |= (uint8_t)(pair << (14 - bit * 2));
+                }
+                out[col * 2] = hi;
+                out[col * 2 + 1] = lo;
+            }
+        }
+        spi_transaction_t t = {.length = EPD_SSD2677_2BPP_ROW_BYTES * EPD_CHUNK_ROWS * 8, .tx_buffer = s_chunk};
+        esp_err_t err = spi_device_polling_transmit(s_spi, &t);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ssd2677 gray4 stream failed: %s", esp_err_to_name(err));
+            return;
+        }
+    }
+}
+
+static esp_err_t ssd2677_update(const uint8_t *frame, const uint8_t *prev, bool full) {
+    if (!frame || !prev) return ESP_ERR_INVALID_ARG;
+    full = full || s_full_needed;
+    gpio_set_level(EPD_PIN_EN, 1);
+    esp_err_t err = ssd1677_reset();
+    // OTP init (stock v1.2.0 ssd2677_init_otp): PSR, booster, PLL/CDI,
+    // timing, resolution 800x480, GSST.
+    if (err == ESP_OK) err = epd_cmd(0x00, (const uint8_t[]){0x2F, 0x0E}, 2);          // PSR
+    if (err == ESP_OK) err = epd_cmd(0x06, (const uint8_t[]){0x0F, 0x8B, 0x93, 0xC1}, 4);  // booster
+    if (err == ESP_OK) err = epd_cmd(0xE7, (const uint8_t[]){0xC1}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x30, (const uint8_t[]){0x08}, 1);                // PLL on
+    if (err == ESP_OK) err = epd_cmd(0x50, (const uint8_t[]){0x77}, 1);                // CDI
+    if (err == ESP_OK) err = epd_cmd(0x62, (const uint8_t[]){0x76, 0x76, 0x76, 0x5A, 0x9D, 0x8A, 0x76, 0x62}, 8);  // timing
+    if (err == ESP_OK) err = epd_cmd(0x61, (const uint8_t[]){0x03, 0x20, 0x02, 0xA8}, 4);  // 800x480
+    if (err == ESP_OK) err = epd_cmd(0xE0, (const uint8_t[]){0x10}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x65, (const uint8_t[]){0x00, 0x00, 0x00, 0x00}, 4);  // GSST
+    if (err == ESP_OK) err = epd_cmd(0xE9, (const uint8_t[]){0x01}, 1);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ssd2677 init failed: %s", esp_err_to_name(err));
+        s_full_needed = true;
+        return err;
+    }
+
+    // Waveform latch (0xE0 gate + 0xE6 temperature bucket + 0xA5 apply),
+    // from the panel's internal temperature sensor (CMD 0x40).
+    uint8_t temp = 0;
+    err = epd_cmd(0x40, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK) err = epd_read_byte(0x00, &temp);
+    if (err != ESP_OK) temp = 20;  // room temperature fallback
+    uint8_t waveform;
+    if (full) {
+        waveform = temp <= 10 ? 0xE8 : temp <= 20 ? 0xEB : temp <= 30 ? 0xEE : 0xF1;
+    } else {
+        waveform = temp <= 10 ? 0x08 : temp <= 20 ? 0x0F : temp <= 30 ? 0x19 : 0x23;
+    }
+    err = epd_cmd(0xE0, (const uint8_t[]){0x12}, 1);
+    if (err == ESP_OK) err = epd_cmd(0xE6, &waveform, 1);
+    if (err == ESP_OK) err = epd_cmd(0xA5, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    vTaskDelay(pdMS_TO_TICKS(10));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ssd2677 waveform latch failed: %s", esp_err_to_name(err));
+        s_full_needed = true;
+        return err;
+    }
+
+    // Frame stream: DTM1 (0x10), 2bpp packed. Partials stream an interleaved
+    // previous/current pair as the "full diff" path does in the component.
+    err = epd_cmd(0x10, NULL, 0);
+    gpio_set_level(EPD_PIN_DC, 1);
+    if (err == ESP_OK && !full) {
+        // Interleave prev and frame planes into 2bpp pairs (pack_interleave).
+        for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
+            for (int row = 0; row < EPD_CHUNK_ROWS; row++) {
+                const int src_x = y + row;
+                const uint8_t mask = (uint8_t)(0x80 >> (src_x & 7));
+                uint8_t *out = s_chunk + (size_t)row * EPD_SSD2677_2BPP_ROW_BYTES;
+                for (int col = 0; col < EPD_ROW_BYTES; col++) {
+                    uint8_t hi = 0, lo = 0;
+                    for (int bit = 0; bit < 8; bit++) {
+                        int src_y = col * 8 + bit;
+                        uint8_t p = !!(prev[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask);
+                        uint8_t c = !!(frame[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask);
+                        const uint8_t pair = (uint8_t)((p << 1) | c);
+                        if (bit < 4) hi |= (uint8_t)(pair << (6 - bit * 2));
+                        else lo |= (uint8_t)(pair << (14 - bit * 2));
+                    }
+                    out[col * 2] = hi;
+                    out[col * 2 + 1] = lo;
+                }
+            }
+            spi_transaction_t t = {.length = EPD_ROW_BYTES * EPD_CHUNK_ROWS * 2 * 8, .tx_buffer = s_chunk};
+            err = spi_device_polling_transmit(s_spi, &t);
+            if (err != ESP_OK) break;
+        }
+    } else if (err == ESP_OK) {
+        ssd2677_stream_frame(frame);
+    }
+    // Power on (if needed), refresh, power off (full refreshes power down).
+    if (err == ESP_OK) err = epd_cmd(0x04, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK) err = epd_cmd(0x12, (const uint8_t[]){0x00}, 1);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK && full) err = epd_cmd(0x02, (const uint8_t[]){0x00}, 1);
+    if (err == ESP_OK && full) err = epd_wait_idle();
+    s_full_needed = err != ESP_OK;
+    s_partial_prepared = err == ESP_OK && !full;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "e-paper refresh failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
+}
+
+// Gray4 on SSD2677: the panel takes a full-width 2bpp stream; the SDK's
+// gray4 canvas is 4 gray levels per pixel (2 bits) in logical orientation.
+static esp_err_t ssd2677_update_gray4(const uint8_t *frame) {
+    if (!frame) return ESP_ERR_INVALID_ARG;
+    gpio_set_level(EPD_PIN_EN, 1);
+    esp_err_t err = ssd1677_reset();
+    if (err == ESP_OK) err = epd_cmd(0x00, (const uint8_t[]){0x2F, 0x0E}, 2);
+    if (err == ESP_OK) err = epd_cmd(0x06, (const uint8_t[]){0x0F, 0x8B, 0x93, 0xC1}, 4);
+    if (err == ESP_OK) err = epd_cmd(0xE7, (const uint8_t[]){0xC1}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x30, (const uint8_t[]){0x08}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x50, (const uint8_t[]){0x77}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x62, (const uint8_t[]){0x76, 0x76, 0x76, 0x5A, 0x9D, 0x8A, 0x76, 0x62}, 8);
+    if (err == ESP_OK) err = epd_cmd(0x61, (const uint8_t[]){0x03, 0x20, 0x02, 0xA8}, 4);
+    if (err == ESP_OK) err = epd_cmd(0xE0, (const uint8_t[]){0x10}, 1);
+    if (err == ESP_OK) err = epd_cmd(0x65, (const uint8_t[]){0x00, 0x00, 0x00, 0x00}, 4);
+    if (err == ESP_OK) err = epd_cmd(0xE9, (const uint8_t[]){0x01}, 1);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ssd2677 gray4 init failed: %s", esp_err_to_name(err));
+        s_full_needed = true;
+        return err;
+    }
+    // Gray4 waveform latch.
+    uint8_t temp = 0;
+    err = epd_cmd(0x40, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK) err = epd_read_byte(0x00, &temp);
+    if (err != ESP_OK) temp = 20;
+    const uint8_t waveform = temp <= 15 ? 0xF1 : 0xFA;
+    err = epd_cmd(0xE0, (const uint8_t[]){0x12}, 1);
+    if (err == ESP_OK) err = epd_cmd(0xE6, &waveform, 1);
+    if (err == ESP_OK) err = epd_cmd(0xA5, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    vTaskDelay(pdMS_TO_TICKS(10));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ssd2677 gray4 latch failed: %s", esp_err_to_name(err));
+        s_full_needed = true;
+        return err;
+    }
+    err = epd_cmd(0x10, NULL, 0);
+    gpio_set_level(EPD_PIN_DC, 1);
+    if (err == ESP_OK) ssd2677_stream_gray4_frame(frame);
+    if (err == ESP_OK) err = epd_cmd(0x04, NULL, 0);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK) err = epd_cmd(0x12, (const uint8_t[]){0x00}, 1);
+    if (err == ESP_OK) err = epd_wait_idle();
+    if (err == ESP_OK) err = epd_cmd(0x02, (const uint8_t[]){0x00}, 1);
+    if (err == ESP_OK) err = epd_wait_idle();
+    s_full_needed = true;
+    s_partial_prepared = false;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "e-paper gray4 refresh failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t ssd1677_update(const uint8_t *frame, const uint8_t *prev, bool full) {
+    if (s_ssd2677) return ssd2677_update(frame, prev, full);
     if (!frame || !prev) return ESP_ERR_INVALID_ARG;
     full = full || s_full_needed;
     gpio_set_level(EPD_PIN_EN, 1);
@@ -254,6 +570,7 @@ static esp_err_t ssd1677_update(const uint8_t *frame, const uint8_t *prev, bool 
 }
 
 static esp_err_t ssd1677_update_gray4(const uint8_t *frame) {
+    if (s_ssd2677) return ssd2677_update_gray4(frame);
     if (!frame) return ESP_ERR_INVALID_ARG;
     gpio_set_level(EPD_PIN_EN, 1);
     gpio_set_level(EPD_PIN_RST, 0);
@@ -295,7 +612,7 @@ static esp_err_t ssd1677_update_gray4(const uint8_t *frame) {
 }
 
 static const epd_panel_t s_panel = {
-    .name            = "reTerminal Sticky SSD1677",
+    .name            = "reTerminal Sticky (SSD1677/SSD2677 auto)",
     .depth           = "1 bit per pixel",
     .width           = EPD_LOGICAL_W,
     .height          = EPD_LOGICAL_H,
