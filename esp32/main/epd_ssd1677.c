@@ -61,6 +61,8 @@ static const char *TAG = "link.led";
 #define EPD_ROW_BYTES   (EPD_W / 8)
 #define EPD_CHUNK_ROWS  40
 #define EPD_CHUNK_BYTES (EPD_ROW_BYTES * EPD_CHUNK_ROWS)
+// The SSD2677 streams 2bpp-packed chunks: twice the 1bpp chunk size.
+#define EPD_CHUNK_BYTES_2BPP (2 * EPD_CHUNK_BYTES)
 #define EPD_BUSY_TIMEOUT_MS 30000
 
 static spi_device_handle_t s_spi;
@@ -74,8 +76,8 @@ static esp_err_t ssd1677_reset(void);
 // Resolved once at init; every refresh path branches on it.
 static bool s_ssd2677;
 
-// SSD2677 busy polarity and streaming geometry (see seeed_epaper driver/ssd2677.c).
-#define EPD_SSD2677_BUSY_IDLE_HIGH   1
+// SSD2677 streaming geometry (see seeed_epaper driver/ssd2677.c); its BUSY
+// idle level (high, vs the SSD1677's low) is asserted by the probe below.
 #define EPD_SSD2677_2BPP_ROW_BYTES   (EPD_W / 4)
 
 static esp_err_t epd_write(bool data, const uint8_t *buf, size_t len) {
@@ -135,14 +137,16 @@ static bool epd_probe_is_ssd2677(void) {
     probed = true;
     cached = false;
 
-    esp_err_t err = ssd1677_reset();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "e-paper IC probe reset failed: %s; assuming SSD1677",
-                 esp_err_to_name(err));
-        return cached;
-    }
+    // Reset pulse with fixed delays: epd_wait_idle() here would deadlock on
+    // an SSD2677, whose BUSY idles high and only reads as idle once the IC
+    // is known (s_ssd2677 is still false at this point).
+    gpio_set_level(EPD_PIN_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(EPD_PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
     uint8_t id = 0;
-    err = epd_read_byte(0x70, &id);
+    esp_err_t err = epd_read_byte(0x70, &id);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "e-paper IC probe read failed: %s; assuming SSD1677",
                  esp_err_to_name(err));
@@ -156,9 +160,11 @@ static bool epd_probe_is_ssd2677(void) {
 }
 
 static esp_err_t epd_wait_idle(void) {
-    const int busy_idle = s_ssd2677 ? EPD_SSD2677_BUSY_IDLE_HIGH : 1;
+    // The SSD1677 asserts BUSY high while busy (idles low); the SSD2677
+    // asserts it low instead (idles high). Wait while the pin reads busy.
+    const int busy_active = s_ssd2677 ? 0 : 1;
     int64_t give_up = esp_timer_get_time() + EPD_BUSY_TIMEOUT_MS * 1000LL;
-    while (gpio_get_level(EPD_PIN_BUSY) == busy_idle) {
+    while (gpio_get_level(EPD_PIN_BUSY) == busy_active) {
         if (esp_timer_get_time() > give_up) return ESP_ERR_TIMEOUT;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -260,7 +266,7 @@ static esp_err_t ssd1677_init(void) {
         .miso_io_num = 12,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = EPD_CHUNK_BYTES,
+        .max_transfer_sz = EPD_CHUNK_BYTES_2BPP,
     };
     // Half-duplex so the probe can read the IC ID on the MOSI line; the
     // refresh paths stay write-only (3-wire, DC as D/C bar).
@@ -271,7 +277,8 @@ static esp_err_t ssd1677_init(void) {
         .queue_size = 1,
         .flags = SPI_DEVICE_HALFDUPLEX,
     };
-    s_chunk = heap_caps_malloc(EPD_CHUNK_BYTES, MALLOC_CAP_DMA);
+    // Sized for the largest chunk streamed: the SSD2677's 2bpp-packed rows.
+    s_chunk = heap_caps_malloc(EPD_CHUNK_BYTES_2BPP, MALLOC_CAP_DMA);
     if (!s_chunk) return ESP_ERR_NO_MEM;
     err = spi_bus_initialize(EPD_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err == ESP_OK) err = spi_bus_add_device(EPD_HOST, &dev, &s_spi);
@@ -308,7 +315,10 @@ static void ssd2677_pack_mono_byte(uint8_t mono, uint8_t *out) {
 
 // The panel's 2bpp plane packs pixel pairs high-bit-first; the frame here
 // is the SDK's 1bpp row-major canvas (logical 480x800, hardware 800x480).
+// A hardware row is logical column src_x across all 800 logical rows
+// (100 mono bytes -> 200 2bpp bytes), matching ssd1677_transpose_rows.
 static void ssd2677_stream_frame(const uint8_t *frame) {
+    const int src_stride = EPD_LOGICAL_W / 8;
     for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
         for (int row = 0; row < EPD_CHUNK_ROWS; row++) {
             const int src_x = y + row;
@@ -319,12 +329,12 @@ static void ssd2677_stream_frame(const uint8_t *frame) {
                 for (int bit = 0; bit < 8; bit++) {
                     int src_y = col * 8 + bit;
                     mono = (uint8_t)(mono << 1 |
-                                     !!(frame[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask));
+                                     !!(frame[(size_t)src_y * src_stride + src_x / 8] & mask));
                 }
                 ssd2677_pack_mono_byte(mono, out + col * 2);
             }
         }
-        spi_transaction_t t = {.length = EPD_ROW_BYTES * EPD_CHUNK_ROWS * 2 * 8, .tx_buffer = s_chunk};
+        spi_transaction_t t = {.length = EPD_SSD2677_2BPP_ROW_BYTES * EPD_CHUNK_ROWS * 8, .tx_buffer = s_chunk};
         esp_err_t err = spi_device_polling_transmit(s_spi, &t);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ssd2677 frame stream failed: %s", esp_err_to_name(err));
@@ -417,10 +427,12 @@ static esp_err_t ssd2677_update(const uint8_t *frame, const uint8_t *prev, bool 
 
     // Frame stream: DTM1 (0x10), 2bpp packed. Partials stream an interleaved
     // previous/current pair as the "full diff" path does in the component.
+    int64_t start = esp_timer_get_time();
     err = epd_cmd(0x10, NULL, 0);
     gpio_set_level(EPD_PIN_DC, 1);
     if (err == ESP_OK && !full) {
         // Interleave prev and frame planes into 2bpp pairs (pack_interleave).
+        const int src_stride = EPD_LOGICAL_W / 8;
         for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
             for (int row = 0; row < EPD_CHUNK_ROWS; row++) {
                 const int src_x = y + row;
@@ -430,8 +442,8 @@ static esp_err_t ssd2677_update(const uint8_t *frame, const uint8_t *prev, bool 
                     uint8_t hi = 0, lo = 0;
                     for (int bit = 0; bit < 8; bit++) {
                         int src_y = col * 8 + bit;
-                        uint8_t p = !!(prev[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask);
-                        uint8_t c = !!(frame[(size_t)src_y * EPD_ROW_BYTES + src_x / 8] & mask);
+                        uint8_t p = !!(prev[(size_t)src_y * src_stride + src_x / 8] & mask);
+                        uint8_t c = !!(frame[(size_t)src_y * src_stride + src_x / 8] & mask);
                         const uint8_t pair = (uint8_t)((p << 1) | c);
                         if (bit < 4) hi |= (uint8_t)(pair << (6 - bit * 2));
                         else lo |= (uint8_t)(pair << (14 - bit * 2));
@@ -440,7 +452,7 @@ static esp_err_t ssd2677_update(const uint8_t *frame, const uint8_t *prev, bool 
                     out[col * 2 + 1] = lo;
                 }
             }
-            spi_transaction_t t = {.length = EPD_ROW_BYTES * EPD_CHUNK_ROWS * 2 * 8, .tx_buffer = s_chunk};
+            spi_transaction_t t = {.length = EPD_SSD2677_2BPP_ROW_BYTES * EPD_CHUNK_ROWS * 8, .tx_buffer = s_chunk};
             err = spi_device_polling_transmit(s_spi, &t);
             if (err != ESP_OK) break;
         }
@@ -460,6 +472,8 @@ static esp_err_t ssd2677_update(const uint8_t *frame, const uint8_t *prev, bool 
         ESP_LOGE(TAG, "e-paper refresh failed: %s", esp_err_to_name(err));
         return err;
     }
+    ESP_LOGI(TAG, "e-paper %s refresh in %d ms", full ? "full" : "fast",
+             (int)((esp_timer_get_time() - start) / 1000));
     return ESP_OK;
 }
 
